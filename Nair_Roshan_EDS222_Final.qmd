@@ -1,0 +1,431 @@
+```{r}
+# Library
+library(tidyverse)
+library(patchwork)
+library(prism)
+library(terra)
+library(glmmTMB)
+library(DHARMa)
+library(ggeffects)
+library(performance)
+library(car)
+library(emmeans)
+library(multcomp)
+library(multcompView)
+```
+
+```{r}
+# Read in data
+bee_sp <- read_csv('data/SEVBeeSpeciesList2002-2019_revised2023-07-19.csv')
+bee_data <- read_csv('data/SEVBeeData2002-2019_revised2023-07-19.csv')
+```
+
+```{r}
+species <- bee_sp |>
+    dplyr::select(1:3) |>  
+    mutate(sp_count = n_distinct(code), .by = genus) |> 
+    arrange(family, genus) |> 
+    mutate(genus = factor(genus, levels = unique(genus))) |> 
+    dplyr::select(!code) |> 
+    distinct()
+
+ggplot(species, aes(x = genus, y = sp_count, fill = family)) +
+    geom_col() +
+    labs(x = 'Genera (Grouped by Family)', y = 'Species (Count)', title = 'Bee Species Counts by Genus')+
+    theme(axis.text.x = element_text(angle = 90))
+```
+
+```{r}
+families <- species |> 
+    dplyr::select(!genus) |> 
+    mutate(sp_count = sum(sp_count), .by = family) |> 
+    distinct()
+
+ggplot(families, aes(x = family, y = sp_count, fill = family)) +
+    geom_col() +
+    labs(x = 'Family', y = 'Species (Count)', title = 'Bee Species Counts by Family')+
+    theme(axis.text.x = element_text(angle = 90))
+```
+
+```{r}
+bee_sp_families <- bee_sp |> 
+    dplyr::select(code, family) |> 
+    distinct()
+
+sp_richness <- bee_data |> 
+    mutate(trap_days = as.numeric(as.Date(end_date) - as.Date(start_date)), trap_days = if_else(is.na(trap_days) | trap_days <= 0, NA_real_, trap_days)) |> 
+    dplyr::select(year, month, ecosystem, trap_days, ANAND002:MLHESTRO) |> 
+    group_by(year, month, ecosystem) |> 
+    summarise(total_trap_days = sum(trap_days, na.rm = TRUE), across((ANAND002:MLHESTRO), ~sum(.x, na.rm = TRUE)), .groups = 'drop') |> 
+    filter(total_trap_days > 0) |> 
+    mutate(across(ANAND002:MLHESTRO, ~ if_else(.x > 0, 1, 0))) |> 
+    mutate(sp_richness = rowSums(pick(ANAND002:MLHESTRO) != 0)) |> 
+    relocate(sp_richness, total_trap_days, .after = ecosystem) |> 
+    mutate(collection_id = row_number()) |> 
+    pivot_longer(cols = -c(collection_id, year, month, ecosystem, sp_richness, total_trap_days), names_to = 'code', values_to = 'count') |> 
+    left_join(bee_sp_families, by = 'code') |> 
+    group_by(collection_id, year, month, ecosystem, total_trap_days, family) |> 
+    summarise(family_richness = sum(count > 0, na.rm = TRUE), .groups = 'drop')
+```
+
+```{r}
+# Plotting species richness by family for each of the ecosystems over time
+bee_data_light <- bee_data |> 
+    dplyr::select(-c(1, 3:6, 8:10)) 
+
+fam_codes <- c(
+  'Andrenidae' = 'AN',
+  'Apidae' = 'AP',
+  'Colletidae' = 'CO',
+  'Halictidae' = 'HA',
+  'Megachilidae' = 'ME',
+  'Melittidae' = 'ML')
+
+ecosystem_codes <- c(
+  'B' = 'Plains Grassland',
+  'C' = 'Desert Shrubland',
+  'G' = 'Desert Grassland')
+
+plot_list <- list()
+
+for (family in seq_along(fam_codes)){
+
+    code <- fam_codes[family]
+    plot_title <- names(fam_codes[family])
+
+    plot_list[[code]] <- bee_data_light |> 
+    dplyr::select(year, ecosystem, starts_with(code)) |> 
+    group_by(year, ecosystem) |> 
+    summarise(across((starts_with(code)), ~sum(.x, na.rm = TRUE)), .groups = 'drop') |> 
+    mutate(across(starts_with(code), ~ if_else(.x > 0, 1, 0))) |> 
+    mutate(sp_richness = rowSums(pick(starts_with(code)) != 0)) |> 
+    relocate(sp_richness, .after = ecosystem) |> 
+    dplyr::select(year, ecosystem, sp_richness) |> 
+    ggplot(aes(x = year, y = sp_richness, color = ecosystem)) +
+        geom_line() + 
+        scale_color_discrete(labels = ecosystem_codes) +
+        labs(title = plot_title, 
+        x = "Year",
+        y = "Species Richness",
+        color = "Ecosystem")
+}
+
+wrap_plots(plot_list) + 
+    plot_layout(guides = 'collect', axis_titles = 'collect') +
+    plot_annotation(title = 'Species Richness by Family by Ecosystem over Time')
+```
+
+Getting PRISM Climate Data for Sevilleta National Wildlife Refuge
+```{r}
+# Defining site points
+ecosystem_sites <- data.frame(
+    site = c('B', 'C', 'G'),
+    lon = c(-106.6345, 	-106.7358, -106.7212),
+    lat = c(34.3364, 34.3329, 34.3362))
+
+# Assigning CRS
+sites_vect <- vect(ecosystem_sites, geom = c('lon', 'lat'), crs = 'EPSG:4326')
+
+# Download 800 m PRISM normals
+prism_set_dl_dir('./prism_monthly')
+
+vars <- c('ppt', 'tmax')
+
+for (var in vars){
+    get_prism_monthlys(type = var, years = 2001:2019, mon = 1:12, keepZip = FALSE)
+}
+
+```
+
+```{r}
+# Extracting site values
+prism_files <- list.files(
+  path = 'prism_monthly',
+  pattern = '\\.(tif|bil)$',
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+# SpatRaster stack
+stack <- rast(prism_files)
+
+# Reprojecting to PRISM CRS
+sites_reprojected <- project(sites_vect, crs(stack))
+
+# Get values for 3 sites
+sites_values <- extract(stack, sites_reprojected, method = 'simple', bind = TRUE) |> 
+    as.data.frame()
+```
+
+```{r}
+# Cacluating annual winter climates
+winter_prism_annual <- sites_values |> 
+    dplyr::select(site, matches('_(19|20)[0-9]{4}')) |> 
+    pivot_longer(cols = -site, names_to = c('variable', 'year', 'month'), names_pattern = '(?i)prism_(ppt|tmax)_.*_((?:19|20)[0-9]{2})([0-9]{2})', values_to = 'value') |> 
+    mutate(year = as.integer(year), month = as.integer(month)) |> 
+    pivot_wider(names_from = variable, values_from = value) |> 
+    filter(month %in% c(11, 12, 1, 2, 3)) |> 
+    mutate(winter_year = ifelse(month %in% c(11, 12), year + 1L, year)) |> 
+    group_by(site, winter_year) |> 
+    summarise(winter_mean_ppt = mean(ppt, na.rm = TRUE),
+              winter_mean_tmax = mean(tmax, na.rm = TRUE),
+              n_months = n(),
+              .groups = 'drop') |> 
+    filter(n_months == 5, winter_year %in% 2002:2019)
+
+```
+```{r}
+# Joining prism with richness and scaling predictors
+family_richness <- sp_richness |> 
+    complete(nesting(collection_id, year, month, ecosystem, total_trap_days), family, fill = list(family_richness = 0)) |> 
+    left_join(winter_prism_annual, by = c('ecosystem' = 'site', 'year' = 'winter_year')) |> 
+    mutate(winter_ppt_z = as.numeric(scale(winter_mean_ppt)), winter_tmax_z = as.numeric(scale(winter_mean_tmax)), log_effort_z = as.numeric(scale(log(total_trap_days))), year_num_z = as.numeric(scale(year)), collection_id = factor(collection_id), year_factor = factor(year), month_factor = factor(month), ecosystem = factor(ecosystem), family = factor(family))
+```
+
+```{r}
+# Fitting the models (poisson and negative binomial)
+
+interactive_poisson <- glmmTMB(family_richness ~ winter_ppt_z * family + winter_tmax_z * family + ecosystem * family + month_factor + (1 | collection_id) + (1 | year_factor), data = family_richness, family = poisson(link = 'log'))
+
+interactive_neg_binomial <- update(interactive_poisson, family = nbinom2(link = 'log'))
+
+AIC(interactive_poisson, interactive_neg_binomial)
+
+# Summary from the lower AIC model
+preferred_model <- if (AIC(interactive_neg_binomial) < AIC(interactive_poisson)) interactive_neg_binomial else interactive_poisson
+summary(preferred_model)
+
+plot(simulateResiduals(preferred_model))
+```
+```{r}
+# Adding effort to model
+
+# Strictly 1:1 scaling for trap days and species (richness per collecting day)
+effort_offset_model <- glmmTMB(family_richness ~ winter_ppt_z * family + winter_tmax_z * family + ecosystem * family + month_factor + offset(log(total_trap_days)) + (1 | collection_id) + (1 | year_factor), data = family_richness, family = nbinom2(link = 'log'))
+
+# Accounting for decelerating species accumulation (flexible covariate)
+effort_covariate_model <- glmmTMB(family_richness ~ winter_ppt_z * family + winter_tmax_z * family + ecosystem * family + month_factor + log_effort_z + (1 | collection_id) + (1 | year_factor), data = family_richness, family = nbinom2(link = 'log'))
+
+# Summary from the lower AIC model
+preferred_model <- if (AIC(effort_covariate_model) < AIC(effort_offset_model)) effort_covariate_model else effort_offset_model
+summary(preferred_model)
+```
+```{r}
+# Fitting model including directional time trend and comparing to effort adjusted model
+time_trend_model <- glmmTMB(family_richness ~ winter_ppt_z * family + winter_tmax_z * family + ecosystem * family + year_num_z * ecosystem + year_num_z * family + month_factor + log_effort_z + (1 | collection_id) + (1 | year_factor), data = family_richness, family = nbinom2(link = 'log'))
+
+preferred_model <- if (AIC(time_trend_model) < AIC(effort_covariate_model)) time_trend_model else effort_covariate_model
+
+car::Anova(preferred_model, type = 'III')
+check_collinearity(preferred_model)
+summary(preferred_model)
+plot(simulateResiduals(preferred_model))
+```
+Because ecosystem:year_num_z is very insignificant, drop it from the model
+```{r}
+# Removing ecosystem:year_num_z from model and assessing final model
+final_model <- update(preferred_model, . ~ . - ecosystem:year_num_z)
+
+AIC(preferred_model, final_model)
+BIC(preferred_model, final_model)
+summary(final_model)
+```
+
+```{r}
+# Geting family slopes and percent change per sd
+
+# Temporal trend
+time_slopes <- emtrends(final_model, ~ family, var = 'year_num_z') |> 
+    summary(infer = c(TRUE, TRUE)) |> 
+    as.data.frame() |> 
+    mutate(predictor = 'Temporal Trend (2002-2019)', net_log_slope = year_num_z.trend)
+
+# Precipitation
+precip_slopes <- emtrends(final_model, ~ family, var = 'winter_ppt_z') |> 
+    summary(infer = c(TRUE, TRUE)) |> 
+    as.data.frame() |> 
+    mutate(predictor = 'Winter Precipitation (November-March)', net_log_slope = winter_ppt_z.trend)
+
+# Temperature
+temp_slopes <- emtrends(final_model, ~ family, var = 'winter_tmax_z') |> 
+    summary(infer = c(TRUE, TRUE)) |> 
+    as.data.frame() |> 
+    mutate(predictor = 'Winter Maximum Temperature (November-March)', net_log_slope = winter_tmax_z.trend)
+
+```
+```{r}
+# Getting and bind the 3 slope tables, finding % change per sd
+family_slopes <- bind_rows(time_slopes, precip_slopes, temp_slopes) |> 
+    mutate(percent_change_per_sd = (exp(net_log_slope) - 1) * 100, lower_percent_ci = (exp(asymp.LCL) - 1) * 100, upper_percent_ci = (exp(asymp.UCL) - 1) * 100) |> 
+    dplyr::select(predictor, family, net_log_slope, SE, percent_change_per_sd, lower_percent_ci, upper_percent_ci, z.ratio, p.value)
+
+# Print table
+family_slopes |> 
+    mutate(across(where(is.numeric) & !p.value, ~ round(.x, 3)), p.value = signif(p.value, 3)) |> 
+    print(row.names = FALSE)
+```
+ - Species Richness: Significant decline in Megachilidae, significant increase in Halictidae
+ - Winter Precipitation: Wet winters significantly reduced Megachilidae richness
+ - Winter Maximum Temperature: Warm winters significantly reduced Colletidae richness
+
+
+
+```{r}
+# # Visualising the model predictions
+
+# # Effect of winter precip by family
+# winter_precip_plot <-  ggpredict(preferred_model, terms = c('winter_ppt_z [all]', 'family')) |> 
+#     plot() + 
+#     labs(title = 'Predicted Richness vs. Winter Precipitation', x = 'Winter Mean Precipitation (Z-score)', y = 'Expected Species Richness')
+
+# # Effect of winter max temp by family
+# winter_temp_plot <-  ggpredict(preferred_model, terms = c('winter_tmax_z [all]', 'family')) |> 
+#     plot() + 
+#     labs(title = 'Predicted Richness vs. Winter Max Temp', x = 'Winter Mean Tmax (Z-score)', y = 'Expected Species Richness')
+
+# # Ecosystem differences by family
+# ecosystem_plot <-  ggpredict(preferred_model, terms = c('ecosystem', 'family')) |> 
+#     plot() + 
+#     scale_x_continuous(breaks = 1:3, labels = unname(ecosystem_codes)) +
+#     labs(title = 'Predicted Richness by Ecosystem', x = 'Ecosystem', y = 'Expected Species Richness')
+
+# (winter_precip_plot | winter_temp_plot) / ecosystem_plot + plot_layout(guides = 'collect')
+```
+
+
+```{r}
+# Preparing for visualisation
+
+# Colour palette
+family_colour_palette <- c('Andrenidae' = '#BD973D', 'Apidae' = '#5F5C29', 'Colletidae' = '#3B7D6E', 'Halictidae' = '#5792CC', 'Megachilidae' = '#4D5B75', 'Melittidae' = '#262E43')
+
+# Get scaling parameters, undo z-scores
+year_mean <- mean(family_richness$year, an.rm = TRUE)
+year_sd <- sd(family_richness$year, na.rm = TRUE)
+ppt_mean <- mean(family_richness$winter_mean_ppt, an.rm = TRUE)
+ppt_sd <- sd(family_richness$winter_mean_ppt, na.rm = TRUE)
+tmax_mean <- mean(family_richness$winter_mean_tmax, an.rm = TRUE)
+tmax_sd <- sd(family_richness$winter_mean_tmax, na.rm = TRUE)
+
+# Site-year means of data to reduce noise
+site_year_means <- family_richness |> 
+    group_by(year, ecosystem, family, winter_mean_ppt, winter_mean_tmax) |> 
+    summarise(mean_richness = mean(family_richness, na.rm = TRUE), .groups = 'drop') |> 
+    mutate(ecosystem_lab = factor(ecosystem, levels = c('B', 'C', 'G'), labels = c('Plains\nGrassland', 'Desert\nShrubland', 'Desert\nGrassland')))
+
+# Slope labels from table
+percent_col <- grep('percent_change_per_sd', names(family_slopes), ignore.case = TRUE, value = TRUE)[1]
+
+slope_labs <-  family_slopes |> 
+    mutate(percent_value = .data[[percent_col]], label = if_else(p.value < 0.05, sprintf('%+.1f%%/SD\n(p = %.3f)*', percent_value, p.value), sprintf('ns (p = %.2f)', p.value)))
+
+# Set theme
+theme <- theme_bw(base_size = 10) +
+    theme(legend.position = 'none', strip.background = element_rect(fill = 'grey'), strip.text = element_text(face = 'bold', size = 9), panel.grid.minor = element_blank())
+```
+
+```{r}
+# Visualisation
+
+# Temporal trends panel
+predict_time <- ggpredict(final_model, terms = c('year_num_z [all]', 'family')) |> 
+    as.data.frame() |> 
+    rename(family = group) |> 
+    mutate(calendar_year = x * year_sd + year_mean)
+
+time_labs <- slope_labs |> 
+    filter(grepl('Temporal', predictor))
+
+plot_time <- ggplot() +
+    geom_point(data = site_year_means, aes(x = year, y = mean_richness, color = family), alpha = 0.5, size = 1.5) +
+    geom_ribbon(data = predict_time, aes(x = calendar_year, ymin = conf.low, ymax = conf.high, fill = family), alpha = 0.25) +
+    geom_line(data = predict_time, aes(x = calendar_year, y = predicted, color = family), linewidth = 1) +
+    geom_text(data = time_labs, aes(x = Inf, y = Inf, label = label), hjust = 1.08, vjust = 1.25, size = 2.8, fontface = 'bold', color = 'black') +
+    facet_wrap(~ family, scales = 'free_y', ncol = 3) +
+    scale_x_continuous(breaks = seq(2004, 2018, by = 4)) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.28))) + 
+    scale_color_manual(values = family_colour_palette) +
+    scale_fill_manual(values = family_colour_palette) +
+    labs(title = 'A. Temporal Trend (2002-2019)', x = 'Year', y = 'Expected Species Richness') +
+    theme
+
+# Precipitation panel
+predict_precip <- ggpredict(final_model, terms = c('winter_ppt_z [all]', 'family')) |> 
+    as.data.frame() |> 
+    rename(family = group) |> 
+    mutate(ppt_mm = x * ppt_sd + ppt_mean)
+
+precip_labs <- slope_labs |> 
+    filter(grepl('Precipitation', predictor))
+
+plot_precip <- ggplot() +
+    geom_point(data = site_year_means, aes(x = winter_mean_ppt, y = mean_richness, color = family), alpha = 0.5, size = 1.5) +
+    geom_ribbon(data = predict_precip, aes(x = ppt_mm, ymin = conf.low, ymax = conf.high, fill = family), alpha = 0.25) +
+    geom_line(data = predict_precip, aes(x = ppt_mm, y = predicted, color = family), linewidth = 1) +
+    geom_text(data = precip_labs, aes(x = Inf, y = Inf, label = label), hjust = 1.08, vjust = 1.25, size = 2.8, fontface = 'bold', color = 'black') +
+    facet_wrap(~ family, scales = 'free_y', ncol = 3) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.28))) + 
+    scale_color_manual(values = family_colour_palette) +
+    scale_fill_manual(values = family_colour_palette) +
+    labs(title = 'B. Winter Precipitation (November-March)', x = 'Mean Monthly Precipitation (mm)', y = 'Species Richness') +
+    theme
+
+# Temperature panel
+predict_tmax <- ggpredict(final_model, terms = c('winter_tmax_z [all]', 'family')) |> 
+    as.data.frame() |> 
+    rename(family = group) |> 
+    mutate(tmax_c = x * tmax_sd + tmax_mean)
+
+tmax_labs <- slope_labs |> 
+    filter(grepl('Temperature', predictor))
+
+plot_tmax <- ggplot() +
+    geom_point(data = site_year_means, aes(x = winter_mean_tmax, y = mean_richness, color = family), alpha = 0.5, size = 1.5) +
+    geom_ribbon(data = predict_tmax, aes(x = tmax_c, ymin = conf.low, ymax = conf.high, fill = family), alpha = 0.25) +
+    geom_line(data = predict_tmax, aes(x = tmax_c, y = predicted, color = family), linewidth = 1) +
+    geom_text(data = tmax_labs, aes(x = Inf, y = Inf, label = label), hjust = 1.08, vjust = 1.25, size = 2.8, fontface = 'bold', color = 'black') +
+    facet_wrap(~ family, scales = 'free_y', ncol = 3) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.28))) + 
+    scale_color_manual(values = family_colour_palette) +
+    scale_fill_manual(values = family_colour_palette) +
+    labs(title = 'C. Winter Maximum Temperature (November-March)', x = 'Mean Monthly Maximum Temperature (°C)', y = 'Species Richness') +
+    theme
+
+# Ecosystem panel
+predict_ecosystem <- ggpredict(final_model, terms = c('ecosystem', 'family')) |> 
+    as.data.frame() |> 
+    rename(family = group) |> 
+    mutate(ecosystem_lab = factor(x, levels = c('B', 'C', 'G'), labels = c('Plains\nGrassland', 'Desert\nShrubland', 'Desert\nGrassland')))
+
+# Calculate pairwise letters by family, checking groups that differ significantly
+emm_ecosystem <- emmeans(final_model, ~ ecosystem | family)
+pairs <- pairs(emm_ecosystem, adjust = 'tukey') |> as.data.frame()
+
+ecosystem_letters <- pairs |> 
+    group_by(family) |> 
+    summarise(letters_object = list(multcompLetters(setNames(p.value, gsub(' - ', '-', contrast)))$Letters), .groups = 'drop') |> 
+    reframe(family = rep(family, lengths(letters_object)), ecosystem = names(unlist(letters_object)), sig_letter = unlist(letters_object)) |> 
+    mutate(ecosystem_lab = factor(ecosystem, levels = c('B', 'C', 'G'), labels = c('Plains\nGrassland', 'Desert\nShrubland', 'Desert\nGrassland'))) |> 
+    left_join(predict_ecosystem |> dplyr::select(family, ecosystem_lab, conf.high), by = c('family', 'ecosystem_lab'))
+
+plot_ecosystem <- ggplot() +
+    geom_jitter(data = site_year_means, aes(x = ecosystem_lab, y = mean_richness, color = family)) +
+    geom_pointrange(data = predict_ecosystem, aes(x = ecosystem_lab, y = predicted, ymin = conf.low, ymax = conf.high), color = 'black', size = 0.5, linewidth = 0.75) +
+    geom_text(data = ecosystem_letters, aes(x = ecosystem_lab, y = conf.high, label = sig_letter), vjust = -0.6, size = 3.2, fontface = 'bold', color = 'black') +
+    facet_wrap(~ family, scales = 'free_y', ncol = 3) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.28))) + 
+    scale_color_manual(values = family_colour_palette) +
+    labs(title = 'D. Ecosystem Type', x = 'Ecosystem', y = 'Species Richness') +
+    theme
+
+# Combining figure
+joint_plot <- (plot_time | plot_precip) / (plot_tmax | plot_ecosystem) + 
+    plot_annotation(title = 'Drivers of Bee Family Species Richness in Sevilleta National Wildlife Refuge (2002-2019)', subtitle = 'GLMM Predictors (±95% CI) on Observed Site-Year Means | Annotations: Net Percent Change per Standard Deviation (* p < 0.05)')
+
+ # Saving plot as png
+ ggsave('sevilleta_bee_richness.png', joint_plot, width = 16, height = 11.5, dpi = 300)
+```
+
+```{r}
+joint_plot
+```
