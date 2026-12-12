@@ -43,8 +43,8 @@ Dryland ecosystems across the globe support high native bee (Hymenoptera: Anthop
 
 This analysis uses two primary datasets to investigate how bee species richness within each bee family is affected by ecosystem type and climatic conditions in the Sevilleta National Wildlife Refuge (SNWR) in New Mexico:
 
-1.  **SEV LTER Bee Dataset:** Long-term monthly funnel-trap collections (March–October) across three core SNWR ecosystems—Plains Grassland (`B`), Chihuahuan Desert Shrubland (`C`), and Desert Grassland (`G`)—obtained from the Environmental Data Initiative (Wright et al., 2023).
-2.  **PRISM Climate Data:** Monthly 800 m gridded total precipitation (`ppt`) and mean maximum temperature (`tmax`) extracted at the exact coordinates of each ecosystem site from the PRISM Climate Group (Oregon State University, 2001–2019).
+1.  **SEV LTER Bee Dataset:** Long-term monthly funnel-trap collections (March–October) across three core SNWR ecosystems—Plains Grassland (B), Chihuahuan Desert Shrubland (C), and Desert Grassland (G)—obtained from the Environmental Data Initiative (Wright et al., 2023).
+2.  **PRISM Climate Data:** Monthly 800 m gridded total precipitation (ppt) and mean maximum temperature (tmax) extracted at the exact coordinates of each ecosystem site from the PRISM Climate Group (Oregon State University, 2001–2019).
 
 ```{r library-options}
 library(tidyverse)
@@ -75,7 +75,7 @@ ecosystem_colour_palette <- c('B' = '#BD973D', 'C' = '#3B7D6E', 'G' = '#4D5B75')
 Two key decisions were made to improve model stability for the SEV LTER bee dataset:
 
 1.  **Pooling Melittidae and Colletidae:** The family Melittidae is represented by only 2 species in this dataset and appears in just 6 of 422 collections (98.6% zeros). Estimating four family-specific interaction terms on 6 non-zero observations produces unstable standard errors; the sample size is too small for reliable inference. Statistically, pooling Melittidae with Colletidae (also small and zero-heavy at 81% zeros) stabilizes variance estimation, and groups two small, predominantly oligolectic families (Minckley et al., 2000; Smith et al., 2025). Biologically, both families exhibit high rates of pollen specialization (oligolecty) and tight host-plant synchronization in desert systems (Minckley et al., 2000; Smith et al., 2025), making them ecologically sensible to evaluate together.
-2.  **Missing Dates and Incomplete Years (2016–2017):** July and September 2017 lack recorded trap start and end dates in the SEV LTER dataset (resulting in `total_trap_days = 0` and excluding 1,585 captured individuals) and are omitted rather than imputing unverified trapping durations that could bias the sampling-effort covariate. Additionally, 2016 and 2017 are incomplete sampling years (August–September 2016 and March/October 2017 are largely absent), which causes artificial decreases in raw annual richness.
+2.  **Missing Dates and Incomplete Years (2016–2017):** July and September 2017 lack recorded trap start and end dates in the SEV LTER dataset (resulting in total_trap_days = 0 and excluding 1,585 captured individuals) and are omitted rather than imputing unverified trapping durations that could bias the sampling-effort covariate. Additionally, 2016 and 2017 are incomplete sampling years (August–September 2016 and March/October 2017 are largely absent), which causes artificial decreases in raw annual richness.
 
 ```{r loading-and-exploration}
 # Reading SEV LTER bee data
