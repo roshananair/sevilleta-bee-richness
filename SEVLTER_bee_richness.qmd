@@ -75,7 +75,7 @@ ecosystem_colour_palette <- c('B' = '#BD973D', 'C' = '#3B7D6E', 'G' = '#4D5B75')
 Two key decisions were made to improve model stability for the SEV LTER bee dataset:
 
 1.  **Pooling Melittidae and Colletidae:** The family Melittidae is represented by only 2 species in this dataset and appears in just 6 of 422 collections (98.6% zeros). Estimating four family-specific interaction terms on 6 non-zero observations produces unstable standard errors; the sample size is too small for reliable inference. Statistically, pooling Melittidae with Colletidae (also small and zero-heavy at 81% zeros) stabilizes variance estimation, and groups two small, predominantly oligolectic families (Minckley et al., 2000; Smith et al., 2025). Biologically, both families exhibit high rates of pollen specialization (oligolecty) and tight host-plant synchronization in desert systems (Minckley et al., 2000; Smith et al., 2025), making them ecologically sensible to evaluate together.
-2.  **Missing Dates and Incomplete Years (2016–2017):** July and September 2017 lack recorded trap start and end dates in the SEV LTER dataset (resulting in total_trap_days = 0 and excluding 1,585 captured individuals) and are omitted rather than imputing unverified trapping durations that could bias the sampling-effort covariate. Additionally, 2016 and 2017 are incomplete sampling years (August–September 2016 and March/October 2017 are largely absent), which causes artificial decreases in raw annual richness.
+2.  **Missing Dates and Incomplete Years (2016–2017):** July and September 2017 lack recorded trap start and end dates in the SEV LTER dataset (resulting in total_trap_days = 0 and excluding 1,585 captured individuals) and are omitted rather than imputing unverified trapping durations. Additionally, 2016 and 2017 are incomplete sampling years (August–September 2016 and March/October 2017 are largely absent), which causes artificial decreases in raw annual richness.
 
 ```{r loading-and-exploration}
 # Reading SEV LTER bee data
@@ -149,7 +149,7 @@ sp_richness |>
         geom_point(size = 1.25) +
         facet_wrap(~ family_pooled, scales = 'free_y', ncol = 1) +
         scale_color_manual(values = ecosystem_colour_palette, labels = ecosystem_codes) +
-        labs(title = 'Mean Monthly Bee Species Richness per Collection by Family and Ecosystem (2002-2019)', x = 'Year', y = 'Mean Species Richness per Collection', color = 'Ecosystem') +
+        labs(title = 'Mean Monthly Species Richness per Collection by Family and Ecosystem (2002-2019)', x = 'Year', y = 'Mean Species Richness per Collection', color = 'Ecosystem') +
     theme_bw(base_size = 10) +
     theme(legend.position = 'bottom')
 ```
@@ -214,8 +214,7 @@ g <- graph_from_data_frame(d = edges, vertices = nodes, directed = TRUE)
 ```
 
 ## PRISM Climate Data Extraction
-
-Extracting PRISM climate monthlys for Winter precipitation and Winter Maximum Temperature.
+To capture site-specific climate conditions at the 3 SEV LTER sites, monthly 800-metre PRISM rasters for precipitation and mean maximum temperature are downloaded for 2001-2019. Site coordinates are converted to point vectors, reprojected to match PRISM CRS, and used to pull data from the raster stack.
 
 ```{r prism-extraction}
 #| output: false
@@ -252,6 +251,7 @@ sites_values <- extract(stack, sites_reprojected, method = 'simple', bind = TRUE
 ```
 
 ## Computing Annual Winter Climate Metrics & Joining with Richness Data
+The extracted monthly climate data is filtered to a Winter timeframe (November-March) and indexed to the calendar year of bee emergence (i.e, November & December observations are assigned to the following sampling year). Mean monthly Winter precipitation and mean monthly Winter maximum temperature data is then joined to the bee family richness dataset, and continuous predictors are standardised to z-scores so they all share a common scale.
 
 ```{r winter-climate-metrics}
 # Calculating annual winter climates (November-March)
@@ -324,7 +324,7 @@ $$
 Where $\text{Richness}_{ijk}$ is the observed species richness for family $i$ in collection $j$ and year $k$, $\mu_{ijk}$ is the expected species richness, $\theta$ is the negative binomial dispersion parameter, and $u_j$ and $v_k$ are random intercepts for collection event and year.
 
 ### Distributional Fit & Diagnostics
-1. **Distribution Selection & Omnibus Interactions:** Comparing the already specified DAG structure across count distributions shows that the Negative Binomial GLMM substantially outperforms the Poisson GLMM ($\Delta\text{AIC} = 45.44$, Negative Binomial $\text{AIC} = 7772.32$ vs. Poisson $\text{AIC} = 7817.76$). Type III Wald $\chi^2$ tests confirm strong overall variation across bee families ($\chi^2 = 1527.39, \text{df} = 4, p < 2.2 \times 10^{-16}$) and season (month_factor: $\chi^2 = 165.22, \text{df} = 7, p < 2.2 \times 10^{-16}$), alongside significant family-level interactions with Winter precipitation ($\chi^2 = 37.32, \text{df} = 4, p = 1.55 \times 10^{-7}$), sampling year ($\chi^2 = 40.43, \text{df} = 4, p = 3.53 \times 10^{-8}$), and ecosystem type ($\chi^2 = 15.75, \text{df} = 8, p = 0.0461$).
+1. **Distribution Selection & Omnibus Interactions:** Comparing the already specified DAG structure across count distributions shows that the Negative Binomial GLMM substantially outperforms the Poisson GLMM ($\Delta\text{AIC} = 45.44$, Negative Binomial $\text{AIC} = 7772.32$ vs. Poisson $\text{AIC} = 7817.76$). Type III Wald $\chi^2$ tests confirm strong overall variation across bee families ($\chi^2 = 1527.39, \text{df} = 4, p < 2.2 \times 10^{-16}$) and season (month_factor: $\chi^2 = 165.21, \text{df} = 7, p < 2.2 \times 10^{-16}$), alongside significant family-level interactions with Winter precipitation ($\chi^2 = 37.32, \text{df} = 4, p = 1.55 \times 10^{-7}$), sampling year ($\chi^2 = 40.43, \text{df} = 4, p = 3.53 \times 10^{-8}$), and ecosystem type ($\chi^2 = 15.75, \text{df} = 8, p = 0.0461$).
 2. **Collinearity & Residual Diagnostics:** Adjusted generalized variance inflation factors (adj. VIF $\le 1.60$ across all terms) confirm low multicollinearity. Simulated quantile residuals from DHARMa show ideal dispersion, close to 1 and non-significant ($\text{dispersion} = 0.9958, p = 0.976$), though the zero-inflation test indicates a modest amount of (14.9% more) excess zeros relative to a standard Negative Binomial expectation ($\text{ratio}_{\text{obs/sim}} = 1.149, p < 2.2 \times 10^{-16}$), driven by seasonal absence in rarer taxa.
 
 ### Model Limitations
@@ -338,19 +338,19 @@ Where $\text{Richness}_{ijk}$ is the observed species richness for family $i$ in
 For each bee family (Andrenidae, Apidae, Colletidae/Melittidae, Halictidae, Megachilidae):
 
 1.  **Winter Precipitation**:
-- **Null Hypothesis (**$H_O$): Winter precipitation has no effect on expected bee species richness.
+- **Null Hypothesis (**$H_0$): Winter precipitation has no effect on expected bee species richness.
 - **Alternative Hypothesis (**$H_A$): Winter precipitation changes subsequent floral resources and overwintering success, affecting expected bee species richness.
 
 2.  **Winter Maximum Temperature**:
-- **Null Hypothesis (**$H_O$): Winter maximum temperature has no effect on expected bee species richness.
+- **Null Hypothesis (**$H_0$): Winter maximum temperature has no effect on expected bee species richness.
 - **Alternative Hypothesis (**$H_A$): Winter maximum temperature changes subsequent floral resources and overwintering success, affecting expected bee species richness.
 
 3.  **Ecosystem**:
-- **Null Hypothesis (**$H_O$): There is no difference in the expected bee species richness across the three ecosystem types (Plains Grassland, Desert Shrubland, and Desert Grassland).
-- **Alternative Hypothesis (**$H_A$): Different ecosystem types effect floral resources and overwintering success, such that expected bee species richness differs across at least 2 ecosystems.
+- **Null Hypothesis (**$H_0$): There is no difference in the expected bee species richness across the three ecosystem types (Plains Grassland, Desert Shrubland, and Desert Grassland).
+- **Alternative Hypothesis (**$H_A$): Different ecosystem types affect floral resources and overwintering success, such that expected bee species richness differs across at least 2 ecosystems.
 
 4.  **Year**:
-- **Null Hypothesis (**$H_O$): There is no trend in expected bee species richness over the 18-year collection period (2002-2019).
+- **Null Hypothesis (**$H_0$): There is no trend in expected bee species richness over the 18-year collection period (2002-2019).
 - **Alternative Hypothesis (**$H_A$): There is a directional trend in bee species richness over the 18-year collection period (2002-2019).
 
 # Family-Specific Slopes with Multiple-Testing Correction
