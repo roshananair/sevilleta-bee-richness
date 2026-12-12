@@ -1,0 +1,529 @@
+---
+title: "Drivers of Bee Richness at the Sevilleta National Wildlife Refuge"
+description: "Investigating how winter climate and desert ecosystems shape bee species richness in central New Mexico (2002-2019)."
+author: "Roshan Andres Nair"
+date: "2026-12-08"
+categories: [R, Modelling]
+image: "SNWR_Socorro_IMG_3922.jpg" 
+draft: false 
+format:
+  html:
+    toc: true
+    code-fold: true 
+    code-tools: true 
+    code-overflow: wrap
+  pdf:
+    toc: true
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+execute:
+  warning: false
+  message: false
+---
+
+![Sevilleta National Wildlife Refuge, Socorro County, New Mexico. Photo by Shari Garland (CC BY-SA 4.0).](SNWR_Socorro_IMG_3922.jpg)
+
+## Introduction & Ecological Context
+
+Dryland ecosystems across the globe support high native bee (Hymenoptera: Anthophila) diversity (Orr et al., 2021), and also face rapid shifts in seasonal precipitation and temperature regimes. The Sevilleta National Wildlife Refuge (SNWR) in central New Mexico, U.S. hosts the Sevilleta Long Term Ecological Research (SEV LTER) Network site, which spans ecological transition zones encompassing plains grassland, desert grassland, and Chihuahuan Desert shrubland ecosystems. Previous work at SNWR has demonstrated that ecosystem state transitions in dryland environments shape native bee community assemblages (Kazenel et al., 2020). Evaluating family-level bee species richness can reveal how different lineages respond to environmental stressors. Bee groups differ in their life history traits, including phenology, pollen specialisation, body size, and nesting biology (Danforth et al., 2019), which may impact their sensitivity to climate change and ecosystem states. In arid environments, abundant and diverse oligolectic (dietary specialist) bee species use their diapause state to synchronize their emergence with the flowering phenology of their host plants and survive resource poor periods (Minckley et al., 2000). Focusing this analysis on Winter climate (here, defined as November - March) targets the physiological and ecological processes that govern pre-adult development and adult emergence in the Spring, which ultimately shape bee species richness across families.
+
+**Research Question:** *How is bee species richness within each bee family affected by ecosystem type, winter precipitation, and winter maximum temperature across 18 years in the Sevilleta National Wildlife Refuge?*
+
+## Data & Causal Framework
+
+### Data Sources & Processing
+
+This analysis uses two primary datasets to investigate how bee species richness within each bee family is affected by ecosystem type and climatic conditions in the Sevilleta National Wildlife Refuge (SNWR) in New Mexico:
+
+1.  **SEV LTER Bee Dataset:** Long-term monthly funnel-trap collections (March–October) across three core SNWR ecosystems—Plains Grassland (`B`), Chihuahuan Desert Shrubland (`C`), and Desert Grassland (`G`)—obtained from the Environmental Data Initiative (Wright et al., 2023).
+2.  **PRISM Climate Data:** Monthly 800 m gridded total precipitation (`ppt`) and mean maximum temperature (`tmax`) extracted at the exact coordinates of each ecosystem site from the PRISM Climate Group (Oregon State University, 2001–2019).
+
+```{r library}
+library(tidyverse)
+library(patchwork)
+library(prism)
+library(terra)
+library(glmmTMB)
+library(DHARMa)
+library(ggeffects)
+library(performance)
+library(car)
+library(emmeans)
+library(multcomp)
+library(multcompView)
+library(igraph)
+library(ggraph)
+
+# Setting contrast options for Type III Anova
+options(contrasts = c("contr.sum", "contr.poly"))
+```
+
+### Data Cleaning, Taxonomic Pooling, & Sampling Coverage
+
+Two key decisions were made to improve model stability for the SEV LTER bee dataset:
+
+1.  **Pooling Melittidae and Colletidae:** The family Melittidae is represented by only 2 species in this dataset and appears in just 6 of 422 collections (98.6% zeros). Estimating four family-specific interaction terms on 6 non-zero observations produces unstable standard errors; the sample size is too small for reliable inference. Statistically, pooling Melittidae with Colletidae (also small and zero-heavy at 81% zeros) stabilizes variance estimation, and groups two small, predominantly oligolectic families (Minckley et al., 2000; Smith et al., 2025). Biologically, both families exhibit high rates of pollen specialization (oligolecty) and tight host-plant synchronization in desert systems (Minckley et al., 2000; Smith et al., 2025), making them ecologically sensible to evaluate together.
+2.  **Missing Dates and Incomplete Years (2016–2017):** July and September 2017 lack recorded trap start and end dates in the SEV LTER dataset (resulting in `total_trap_days = 0` and excluding 1,585 captured individuals) and are omitted rather than imputing unverified trapping durations that could bias the sampling-effort covariate. Additionally, 2016 and 2017 are incomplete sampling years (August–September 2016 and March/October 2017 are largely absent), which causes artificial decreases in raw annual richness.
+
+```{r loading-and-exploration}
+# Reading SEV LTER bee data
+bee_sp <- read_csv('data/SEVBeeSpeciesList2002-2019_revised2023-07-19.csv')
+bee_data <- read_csv('data/SEVBeeData2002-2019_revised2023-07-19.csv')
+
+# Pooling Melittidae and Colletidae
+bee_sp_pooled <- bee_sp |> 
+    mutate(family_pooled = if_else(family %in% c('Melittidae', 'Colletidae'), 'Colletidae/Melittidae', family))
+
+# Exploratory plot 1: Species count by genus
+species <- bee_sp_pooled |>
+    dplyr::select(code, genus, family_pooled) |>  
+    mutate(sp_count = n_distinct(code), .by = genus) |> 
+    arrange(family_pooled, genus) |> 
+    mutate(genus = factor(genus, levels = unique(genus))) |> 
+    dplyr::select(!code) |> 
+    distinct()
+
+genus_p <- ggplot(species, aes(x = genus, y = sp_count, fill = family_pooled)) +
+    geom_col() +
+    labs(x = 'Genera (Grouped by Family)', y = 'Species (Count)', title = 'A. SEV LTER Bee Species by Genus', fill = 'Family') +
+    theme_bw(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7))
+
+# Exploratory plot 2: Species count by family
+families <- species |> 
+    dplyr::select(!genus) |> 
+    mutate(sp_count = sum(sp_count), .by = family_pooled) |> 
+    distinct()
+
+family_p <- ggplot(families, aes(x = reorder(family_pooled, -sp_count), y = sp_count, fill = family_pooled)) +
+    geom_col(show.legend = FALSE) +
+    labs(x = 'Family', y = 'Species (Count)', title = 'B. SEV LTER Bee Species by Family') +
+    theme_bw(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+genus_p / family_p + plot_layout(heights = c(1.3, 1))
+```
+
+```{r aggregate-richness}
+bee_sp_families <- bee_sp_pooled |> 
+    dplyr::select(code, family_pooled) |> 
+    distinct()
+
+sp_richness <- bee_data |> 
+    mutate(trap_days = as.numeric(as.Date(end_date) - as.Date(start_date)), trap_days = if_else(is.na(trap_days) | trap_days <= 0, NA_real_, trap_days)) |> 
+    dplyr::select(year, month, ecosystem, trap_days, ANAND002:MLHESTRO) |> 
+    group_by(year, month, ecosystem) |> 
+    summarise(total_trap_days = sum(trap_days, na.rm = TRUE), across((ANAND002:MLHESTRO), ~sum(.x, na.rm = TRUE)), .groups = 'drop') |> 
+    filter(total_trap_days > 0) |> 
+    mutate(across(ANAND002:MLHESTRO, ~ if_else(.x > 0, 1, 0))) |> 
+    mutate(sp_richness = rowSums(pick(ANAND002:MLHESTRO) != 0)) |> 
+    relocate(sp_richness, total_trap_days, .after = ecosystem) |> 
+    mutate(collection_id = row_number()) |> 
+    pivot_longer(cols = -c(collection_id, year, month, ecosystem, sp_richness, total_trap_days), names_to = 'code', values_to = 'count') |> 
+    left_join(bee_sp_families, by = 'code') |> 
+    group_by(collection_id, year, month, ecosystem, total_trap_days, family_pooled) |> 
+    summarise(family_richness = sum(count > 0, na.rm = TRUE), .groups = 'drop')
+
+# Plotting trends in observed species richness by family and ecosystem
+ecosystem_codes <- c('B' = 'Plains Grassland', 'C' = 'Desert Shrubland', 'G' = 'Desert Grassland')
+
+sp_richness |> 
+    group_by(year, ecosystem, family_pooled) |> 
+    summarise(annual_richness = mean(family_richness), .groups = 'drop') |> 
+    ggplot(aes(x = year, y = annual_richness, color = ecosystem)) +
+        geom_line(linewidth = 0.75) + 
+        geom_point(size = 1.25) +
+        facet_wrap(~ family_pooled, scales = 'free_y', ncol = 1) +
+        scale_color_discrete(labels = ecosystem_codes) +
+        labs(title = 'Mean Monthly Bee Species Richness per Collection by Family and Ecosystem (2002-2019)', x = 'Year', y = 'Mean Species Richness per Collection', color = 'Ecosystem') +
+    theme_bw(base_size = 10) +
+    theme(legend.position = 'bottom')
+```
+
+### Theoretical Ecological Relationships: Directed Acyclic Graph (DAG)
+
+This Directed Acyclic Graph (DAG) illustrates the hypothesized causal relationships between temporal, climatic, and ecological variables that influence bee family richness and separates observed and measured model predictors from unmeasured ecological and detection mediators. Temporal trends and seasonality (Year & Month) drive climate (Winter Precipitation and Maximum Temperature), which when combined with Ecosystem type govern Angiosperm Diversity, Pre-Adult Development, and True Bee Abundance across Bee Families. Because passive funnel traps capture actively foraging bees, True Bee Abundance is a key unobserved mediator that links winter climate and detected species richness. While Sampling Effort is part of the causal sampling process, it varies minimally across collections and is later omitted from the regression model, while Month is included to control for seasonal phenology. Any variables that increase True Bee Abundance would also increase the probability of detecting species.
+
+```{r dag}
+#| fig-width: 9
+#| fig-height: 5
+nodes <- tibble(name = c(
+    'Year',
+    'Month',
+    'Sampling\nEffort',
+    'Winter Maximum\nTemperature',
+    'Winter\nPrecipitation',
+    'Ecosystem',
+    'Angiosperm\nDiversity',
+    'Pre-Adult\nDevelopment',
+    'True Bee\nAbundance',
+    'Bee Family',
+    'Bee Species\nRichness'),
+    x = c(1.0, 1.0, 3.0, 3.0, 3.0, 2.0, 5.2, 6.0, 5.2, 6.8, 7.6),
+    y = c(3.7, 1.8, 0.3, 3.6, 2.5, 0.8, 0.7, 3.6, 2.5, 0.3, 2.5))
+
+unobserved_nodes <- c('Angiosperm\nDiversity', 'Pre-Adult\nDevelopment', 'True Bee\nAbundance')
+
+edges <- tibble(
+    from = c('Year', 'Year', 'Year',
+            'Month', 'Month', 'Month',
+            'Sampling\nEffort', 'Sampling\nEffort',
+            'Winter Maximum\nTemperature', 'Winter Maximum\nTemperature', 'Winter Maximum\nTemperature',
+            'Winter\nPrecipitation', 'Winter\nPrecipitation', 'Winter\nPrecipitation',
+            'Ecosystem', 'Ecosystem',
+            'Angiosperm\nDiversity',
+            'Pre-Adult\nDevelopment',
+            'True Bee\nAbundance',
+            'Bee Family'),
+    to = c('Winter Maximum\nTemperature', 'Winter\nPrecipitation', 'Bee Species\nRichness',
+            'Winter Maximum\nTemperature', 'Winter\nPrecipitation', 'True Bee\nAbundance',
+            'True Bee\nAbundance', 'Bee Species\nRichness',
+            'Pre-Adult\nDevelopment', 'Angiosperm\nDiversity', 'True Bee\nAbundance',
+            'Pre-Adult\nDevelopment', 'Angiosperm\nDiversity', 'True Bee\nAbundance',
+            'Angiosperm\nDiversity', 'Pre-Adult\nDevelopment',
+            'Bee Species\nRichness',
+            'Bee Species\nRichness',
+            'Bee Species\nRichness',
+            'Bee Species\nRichness')) |> 
+            mutate(pathway = if_else(from %in% unobserved_nodes | to %in% unobserved_nodes, 'Unobserved', 'Observed'))
+
+g <- graph_from_data_frame(d = edges, vertices = nodes, directed = TRUE)
+    ggraph(g, layout = 'manual', x = x, y = y) +
+    geom_edge_link(aes(edge_colour = pathway, start_cap = label_rect(node1.name, padding = margin(4, 4, 4, 4, 'mm')), end_cap = label_rect(node2.name, padding = margin(4, 4, 4, 4, 'mm'))), arrow = arrow(length = unit(2.8, 'mm'), type = 'closed'), edge_width = 0.75, show.legend = FALSE) +
+    scale_edge_colour_manual(values = c('Observed' = 'white', 'Unobserved' = '#F4A261')) +
+    geom_node_text(aes(label = name, color = name %in% c('Angiosperm\nDiversity', 'Pre-Adult\nDevelopment', 'True Bee\nAbundance')), size = 3.5, fontface = 'bold', lineheight = 0.95, show.legend = FALSE) +
+    scale_color_manual(values = c('FALSE' = 'white', 'TRUE' = '#F4A261')) +
+    labs(title = 'DAG of Bee Species Richness at Sevilleta NWR', subtitle = 'White: Observed Variables | Orange: Unobserved Mediators') +
+    theme_void() +
+    theme(plot.background = element_rect(fill = '#0F2537', color = NA), panel.background = element_rect(fill = '#0F2537', color = NA), plot.title = element_text(color = 'white', face = 'bold', size = 12, hjust = 0.5), plot.subtitle = element_text(color = '#CBD5E1', size = 9, hjust = 0.5), plot.margin = margin(15, 20, 15, 20)) +
+    coord_cartesian(clip = 'off')
+```
+
+## PRISM Climate Data Extraction
+
+Extracting PRISM climate monthlys for Winter precipitation and Winter Maximum Temperature.
+
+```{r prism-extraction}
+#| output: false
+# Defining site points
+ecosystem_sites <- data.frame(
+    site = c('B', 'C', 'G'),
+    lon = c(-106.6345, 	-106.7358, -106.7212),
+    lat = c(34.3364, 34.3329, 34.3362))
+
+# Assigning a CRS and setting geometry based on coordinates
+sites_vect <- vect(ecosystem_sites, geom = c('lon', 'lat'), crs = 'EPSG:4326')
+
+# Download 800 m PRISM normals
+prism_set_dl_dir('./prism_monthly')
+
+vars <- c('ppt', 'tmax')
+for (var in vars){
+    get_prism_monthlys(type = var, years = 2001:2019, mon = 1:12, keepZip = FALSE)}
+
+# Extracting site values
+prism_files <- list.files(
+  path = 'prism_monthly',
+  pattern = '\\.(tif|bil)$',
+  recursive = TRUE,
+  full.names = TRUE)
+
+# SpatRaster stack and reprojecting to PRISM CRS
+stack <- rast(prism_files)
+sites_reprojected <- project(sites_vect, crs(stack))
+
+# Extracting values for 3 sites of interest
+sites_values <- extract(stack, sites_reprojected, method = 'simple', bind = TRUE) |> 
+    as.data.frame()
+```
+
+## Computing Annual Winter Climate Metrics & Joining with Richness Data
+
+```{r winter-climate-metrics}
+# Calculating annual winter climates (November-March)
+winter_prism_annual <- sites_values |> 
+    dplyr::select(site, matches('_(19|20)[0-9]{4}')) |> 
+    pivot_longer(cols = -site, names_to = c('variable', 'year', 'month'), names_pattern = '(?i).*(ppt|tmax).*((?:19|20)[0-9]{2})([0-9]{2}).*', values_to = 'value') |> 
+    mutate(variable = tolower(variable), year = as.integer(year), month = as.integer(month)) |> 
+    filter(!is.na(variable), !is.na(year), !is.na(month)) |>
+    pivot_wider(names_from = variable, values_from = value) |> 
+    filter(month %in% c(11, 12, 1, 2, 3)) |> 
+    mutate(winter_year = ifelse(month %in% c(11, 12), year + 1L, year)) |> 
+    group_by(site, winter_year) |> 
+    summarise(winter_mean_ppt = mean(ppt, na.rm = TRUE),
+              winter_mean_tmax = mean(tmax, na.rm = TRUE),
+              n_months = n(),
+              .groups = 'drop') |> 
+    filter(n_months == 5, winter_year %in% 2002:2019)
+
+# Joining prism climate with richness data and scaling predictors (z-scores)
+family_richness <- sp_richness |> 
+    complete(nesting(collection_id, year, month, ecosystem, total_trap_days), family_pooled, fill = list(family_richness = 0)) |> 
+    left_join(winter_prism_annual, by = c('ecosystem' = 'site', 'year' = 'winter_year')) |> 
+    mutate(winter_ppt_z = as.numeric(scale(winter_mean_ppt)), winter_tmax_z = as.numeric(scale(winter_mean_tmax)), log_effort_z = as.numeric(scale(log(total_trap_days))), year_num_z = as.numeric(scale(year)), collection_id = factor(collection_id), year_factor = factor(year), month_factor = factor(month), ecosystem = factor(ecosystem), family_pooled = factor(family_pooled))
+```
+
+## Model Specification & Statistical Notation
+
+To avoid post-selection p-value inflation caused by stepwise regression for model selection, and because bee species richness is a positive integer count response variable and exhibits overdispersion (variance exceeds mean) compared to a Poisson distribution, a specified DAG-informed Negative Binomial Generalised Linear Mixed Model (GLMM) is used. Sampling effort does not vary much across the dataset (415 of 422 collections deployed 10 traps for approximately 14 days), so the standardised log of trap days is not included in the model as a covariate. All other observed/measured predictors were included in the model based on their anticipated causal contributions to the response variable, bee species richness. Because bee lineages differ in their life history traits (e.g., host plant specialisation, nesting substrate), climatic predictors, ecosystem type, and year are included as interactive terms with bee family, allowing the predictors to independently affect lineages. Sampling month is included as an additive covariate to control for seasonal phenology.
+
+```{r fitting-models}
+#| output: false
+# Comparing Poisson and Negative Binomial models on the DAG-informed model
+poisson_model <- glmmTMB(family_richness ~ winter_ppt_z * family_pooled + winter_tmax_z * family_pooled + ecosystem * family_pooled + year_num_z * family_pooled + month_factor + (1 | collection_id) + (1 | year_factor), data = family_richness, family = poisson(link = 'log'))
+
+negative_binomial_model <- update(poisson_model, family = nbinom2(link = 'log'))
+
+AIC(poisson_model, negative_binomial_model)
+preferred_model <- if (AIC(negative_binomial_model) < AIC(poisson_model)) negative_binomial_model else poisson_model
+car::Anova(preferred_model, type = 'III')
+check_collinearity(preferred_model)
+
+# DHARMa residual diagnostics
+simulated_residuals <- simulateResiduals(preferred_model, plot = FALSE)
+testDispersion(simulated_residuals, plot = FALSE)
+testZeroInflation(simulated_residuals, plot = FALSE)
+par(mar = c(4, 4, 2, 1))
+plot(simulated_residuals)
+```
+
+$$
+\begin{aligned}
+\text{Richness}_{ijk} &\sim \text{NegBin}(\mu_{ijk}, \theta) \\[6pt]
+\log(\mu_{ijk}) &= \beta_0 
++ \beta_1\,\text{WinterPrecip} 
++ \beta_2\,\text{WinterTmax} 
++ \beta_3\,\text{Ecosystem} 
++ \beta_4\,\text{Year} \\
+&\quad + \beta_5\,\text{Family} 
++ \beta_6\,\text{Month} \\
+&\quad + \beta_7(\text{WinterPrecip} \times \text{Family}) 
++ \beta_8(\text{WinterTmax} \times \text{Family}) \\
+&\quad + \beta_9(\text{Ecosystem} \times \text{Family}) 
++ \beta_{10}(\text{Year} \times \text{Family}) \\
+&\quad + u_j + v_k \\[6pt]
+u_j &\sim \mathcal{N}(0, \sigma^2_{\text{collection}}) \\
+v_k &\sim \mathcal{N}(0, \sigma^2_{\text{year}})
+\end{aligned}
+$$
+
+Where $\text{Richness}_{ijk}$ is the observed species richness for family $i$ in collection $j$ and year $k$, $\mu_{ijk}$ is the expected species richness, $\theta$ is the negative binomial dispersion parameter, and $u_j$ and $v_k$ are random intercepts for collection event and year.
+
+### Distributional Fit & Diagnostics
+1. **Distribution Selection & Omnibus Interactions:** Comparing the already specified DAG structure across count distributions shows that the Negative Binomial GLMM substantially outperforms the Poisson GLMM ($\Delta\text{AIC} = 45.44$, Negative Binomial $\text{AIC} = 7772.32$ vs. Poisson $\text{AIC} = 7817.76$). Type III Wald $\chi^2$ tests confirm strong overall variation across bee families ($\chi^2 = 1527.39, \text{df} = 4, p < 2.2 \times 10^{-16}$) and season (month_factor: $\chi^2 = 165.22, \text{df} = 7, p < 2.2 \times 10^{-16}$), alongside significant family-level interactions with Winter precipitation ($\chi^2 = 37.32, \text{df} = 4, p = 1.55 \times 10^{-7}$), sampling year ($\chi^2 = 40.43, \text{df} = 4, p = 3.53 \times 10^{-8}$), and ecosystem type ($\chi^2 = 15.75, \text{df} = 8, p = 0.0461$).
+2. **Collinearity & Residual Diagnostics:** Adjusted generalized variance inflation factors (adj. VIF $\le 1.60$ across all terms) confirm low multicollinearity. Simulated quantile residuals from DHARMa show ideal dispersion, close to 1 and non-significant ($\text{dispersion} = 0.9958, p = 0.976$), though the zero-inflation test indicates a modest amount of (14.9% more) excess zeros relative to a standard Negative Binomial expectation ($\text{ratio}_{\text{obs/sim}} = 1.149, p < 2.2 \times 10^{-16}$), driven by seasonal absence in rarer taxa.
+
+### Model Limitations
+
+1. **Detection vs. True Species Richness:** Passive funnel traps capture actively foraging bees, therefore estimated effects of winter precipitation reflect both true increases in bee community diversity and higher capture rates during high-abundance years.
+2. **Spatial Resolution of Climate:** PRISM 800 metre pixels capture overall site-level climates across the three Sevilleta ecosystems, but do not describe fine-scale microclimates (e.g., ground nest depth or plant shading) where solitary bees overwinter.
+3. **Unmeasured Floral Resources & Excess Zeros:** Data on angiosperm diversity was not included in this analysis, leaving floral resource availability as an unmeasured mediator. Additionally, the modest excess of observed zeros ($\text{ratio}_{\text{obs/sim}} = 1.149$) suggests that future work could explore zero-inflated Negative Binomial models to separate seasonal absence from abundance-driven richness.
+
+## Hypothesis & Statistical Inference
+
+For each bee family (Andrenidae, Apidae, Colletidae/Melittidae, Halictidae, Megachilidae):
+
+1.  **Winter Precipitation**:
+- **Null Hypothesis (**$H_O$): Winter precipitation has no effect on expected bee species richness.
+- **Alternative Hypothesis (**$H_A$): Winter precipitation changes subsequent floral resources and overwintering success, affecting expected bee species richness.
+
+2.  **Winter Maximum Temperature**:
+- **Null Hypothesis (**$H_O$): Winter maximum temperature has no effect on expected bee species richness.
+- **Alternative Hypothesis (**$H_A$): Winter maximum temperature changes subsequent floral resources and overwintering success, affecting expected bee species richness.
+
+3.  **Ecosystem**:
+- **Null Hypothesis (**$H_O$): There is no difference in the expected bee species richness across the three ecosystem types (Plains Grassland, Desert Shrubland, and Desert Grassland).
+- **Alternative Hypothesis (**$H_A$): Different ecosystem types effect floral resources and overwintering success, such that expected bee species richness differs across at least 2 ecosystems.
+
+4.  **Year**:
+- **Null Hypothesis (**$H_O$): There is no trend in expected bee species richness over the 18-year collection period (2002-2019).
+- **Alternative Hypothesis (**$H_A$): There is a directional trend in bee species richness over the 18-year collection period (2002-2019).
+
+# Family-Specific Slopes with Multiple-Testing Correction
+To control the error rate across the family tests per predictor without sacrificing power, a Holm's step-down adjustment is applied to each continuous predictor and Tukey's HSD adjustment is applied for pairwise ecosystem contrasts.
+
+```{r extracting-slopes}
+# Extracting family-specific slopes for each predictor with Holm adjustment
+get_family_slopes <- function(model, predictor, predictor_label) {
+
+    # Estimating marginal linear trends for each family (log scale slopes)
+    family_marginal_trends <- emtrends(model, ~ family_pooled, var = predictor)
+
+    # Extracting unadjusted 95% confidence intervals on the log scale
+    slope_confidence_intervals <- summary(family_marginal_trends, infer = c(TRUE, FALSE)) |> 
+        as.data.frame() |> 
+        rename(log_scale_slope = 2, ci_lower_log = any_of(c("asymp.LCL", "lower.CL")), ci_upper_log = any_of(c("asymp.UCL", "upper.CL")))
+
+    # Extracting Holm adjusted p-values for each predictor across families (control error rate without loss of power)
+    holm_adjusted_tests <- summary(family_marginal_trends, infer = c(FALSE, TRUE), adjust = 'holm') |>
+        as.data.frame() |>
+        dplyr::select(family_pooled, test_statistic = any_of(c('t.ratio', 'z.ratio')), p.value)
+
+    # Combining confidence intervals and adjusted p-values, transform log slopes to percent change per standard deviation
+    left_join(slope_confidence_intervals, holm_adjusted_tests, by = 'family_pooled') |>
+        mutate(predictor_name = predictor_label, percent_change_per_sd = (exp(log_scale_slope) - 1) * 100, lower_percent_ci = (exp(ci_lower_log) - 1) * 100, upper_percent_ci = (exp(ci_upper_log) - 1) * 100) |> 
+        dplyr::select(predictor_name, family_pooled, log_scale_slope, SE, percent_change_per_sd, lower_percent_ci, upper_percent_ci, test_statistic, p.value)}
+
+# Compiling family-specific slopes for each continuous predictor
+family_slope_summary <- bind_rows(
+    get_family_slopes(preferred_model, 'year_num_z', 'Temporal Trend (2002-2019)'),
+    get_family_slopes(preferred_model, 'winter_ppt_z', 'Winter Precipitation (November-March)'),
+    get_family_slopes(preferred_model, 'winter_tmax_z', 'Winter Maximum Temperature (November-March)'))
+
+# Formatting and printing summary table of family-specific slopes with Holm-adjusted p-values
+family_slope_summary |> 
+    mutate(across(where(is.numeric) & !p.value, ~ round(.x, 2)), p.value = signif(p.value, 3)) |> 
+    knitr::kable(col.names = c('Predictor', 'Family', 'Log-Scale Slope', 'SE', 'Percent Change per SD', 'Lower 95% CI (%)', 'Upper 95% CI (%)', 'Test Statistic', 'Holm-Adjusted P-Value'), caption = 'Family-Specific Slopes for Each Predictor with 95% Confidence Intervals and Holm-Adjusted P-Values')
+```
+
+## Visualising Model Predictions
+
+```{r figure}
+#| fig-width: 15
+#| fig-height: 11
+
+# Setting colour palette
+family_colour_palette <- c('Andrenidae' = '#BD973D', 'Apidae' = '#5F5C29', 'Colletidae/Melittidae' = '#3B7D6E', 'Halictidae' = '#5792CC', 'Megachilidae' = '#4D5B75')
+
+# Scaling parameters, undo z-scores
+year_mean <- mean(family_richness$year, na.rm = TRUE)
+year_sd <- sd(family_richness$year, na.rm = TRUE)
+ppt_mean <- mean(family_richness$winter_mean_ppt, na.rm = TRUE)
+ppt_sd <- sd(family_richness$winter_mean_ppt, na.rm = TRUE)
+tmax_mean <- mean(family_richness$winter_mean_tmax, na.rm = TRUE)
+tmax_sd <- sd(family_richness$winter_mean_tmax, na.rm = TRUE)
+
+# Aggregating site-year means
+site_year_means <- family_richness |> 
+    group_by(year, ecosystem, family_pooled, winter_mean_ppt, winter_mean_tmax) |> 
+    summarise(mean_richness = mean(family_richness, na.rm = TRUE), .groups = 'drop') |> 
+    mutate(ecosystem_lab = factor(ecosystem, levels = c('B', 'C', 'G'), labels = c('Plains\nGrassland', 'Desert\nShrubland', 'Desert\nGrassland')))
+
+# Formatting Holm-adjusted slope labels
+slope_labs <-  family_slope_summary |> 
+    mutate(label = if_else(p.value < 0.05, sprintf('%+.1f%%/SD\n(p = %.3f)*', percent_change_per_sd, p.value), sprintf('%+.1f%%/SD\n(ns, p = %.2f)', percent_change_per_sd, p.value)))
+
+# Shared theme for all plots
+shared_theme <- theme_bw(base_size = 10) +
+    theme(legend.position = 'none', strip.background = element_rect(fill = '#E2E8F0'), strip.text = element_text(face = 'bold', size = 9), panel.grid.minor = element_blank())
+
+# Panel A: Temporal Trend (2002-2019)
+predict_time <- ggpredict(preferred_model, terms = c('year_num_z [all]', 'family_pooled')) |> 
+    as.data.frame() |> 
+    rename(family_pooled = group) |> 
+    mutate(calendar_year = x * year_sd + year_mean)
+
+plot_time <- ggplot() +
+    geom_point(data = site_year_means, aes(x = year, y = mean_richness, color = family_pooled), alpha = 0.5, size = 1.5) +
+    geom_ribbon(data = predict_time, aes(x = calendar_year, ymin = conf.low, ymax = conf.high, fill = family_pooled), alpha = 0.25) +
+    geom_line(data = predict_time, aes(x = calendar_year, y = predicted, color = family_pooled), linewidth = 1) +
+    geom_text(data = filter(slope_labs, grepl('Temporal', predictor_name)), aes(x = Inf, y = Inf, label = label), hjust = 1.08, vjust = 1.25, size = 2.8, fontface = 'bold', color = 'black') +
+    facet_wrap(~ family_pooled, scales = 'free_y', ncol = 3) +
+    scale_x_continuous(breaks = seq(2004, 2018, by = 4)) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.30))) + 
+    scale_color_manual(values = family_colour_palette) +
+    scale_fill_manual(values = family_colour_palette) +
+    labs(title = 'A. Temporal Trend (2002-2019)', x = 'Year', y = 'Expected Species Richness') +
+    shared_theme
+
+# Panel B: Winter Precipitation (November-March)
+predict_precip <- ggpredict(preferred_model, terms = c('winter_ppt_z [all]', 'family_pooled')) |> 
+    as.data.frame() |> 
+    rename(family_pooled = group) |> 
+    mutate(ppt_mm = x * ppt_sd + ppt_mean)
+
+plot_precip <- ggplot() +
+    geom_point(data = site_year_means, aes(x = winter_mean_ppt, y = mean_richness, color = family_pooled), alpha = 0.5, size = 1.5) +
+    geom_ribbon(data = predict_precip, aes(x = ppt_mm, ymin = conf.low, ymax = conf.high, fill = family_pooled), alpha = 0.25) +
+    geom_line(data = predict_precip, aes(x = ppt_mm, y = predicted, color = family_pooled), linewidth = 1) +
+    geom_text(data = filter(slope_labs, grepl('Precipitation', predictor_name)), aes(x = Inf, y = Inf, label = label), hjust = 1.08, vjust = 1.25, size = 2.8, fontface = 'bold', color = 'black') +
+    facet_wrap(~ family_pooled, scales = 'free_y', ncol = 3) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.30))) + 
+    scale_color_manual(values = family_colour_palette) +
+    scale_fill_manual(values = family_colour_palette) +
+    labs(title = 'B. Winter Precipitation (November-March)', x = 'Mean Monthly Winter Precipitation (mm)', y = 'Expected Species Richness') +
+    shared_theme
+
+# Panel C: Winter Maximum Temperature (November-March)
+predict_tmax <- ggpredict(preferred_model, terms = c('winter_tmax_z [all]', 'family_pooled')) |> 
+    as.data.frame() |> 
+    rename(family_pooled = group) |> 
+    mutate(tmax_c = x * tmax_sd + tmax_mean)
+
+plot_tmax <- ggplot() +
+    geom_point(data = site_year_means, aes(x = winter_mean_tmax, y = mean_richness, color = family_pooled), alpha = 0.5, size = 1.5) +
+    geom_ribbon(data = predict_tmax, aes(x = tmax_c, ymin = conf.low, ymax = conf.high, fill = family_pooled), alpha = 0.25) +
+    geom_line(data = predict_tmax, aes(x = tmax_c, y = predicted, color = family_pooled), linewidth = 1) +
+    geom_text(data = filter(slope_labs, grepl('Temperature', predictor_name)), aes(x = Inf, y = Inf, label = label), hjust = 1.08, vjust = 1.25, size = 2.8, fontface = 'bold', color = 'black') +
+    facet_wrap(~ family_pooled, scales = 'free_y', ncol = 3) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.30))) + 
+    scale_color_manual(values = family_colour_palette) +
+    scale_fill_manual(values = family_colour_palette) +
+    labs(title = 'C. Winter Maximum Temperature (November-March)', x = 'Mean Monthly Winter Maximum Temperature (°C)', y = 'Expected Species Richness') +
+    shared_theme
+
+# Panel D. Ecosystem Type with Tukey pairwise comparisons
+predict_ecosystem <- ggpredict(preferred_model, terms = c('ecosystem', 'family_pooled')) |> 
+    as.data.frame() |> 
+    rename(family_pooled = group) |> 
+    mutate(ecosystem_lab = factor(x, levels = c('B', 'C', 'G'), labels = c('Plains\nGrassland', 'Desert\nShrubland', 'Desert\nGrassland')))
+
+# Estimating marginal mean species richness across ecosystems for each family
+family_ecosystem_means <- emmeans(preferred_model, ~ ecosystem | family_pooled)
+
+# Running Tukey pairwise comparisons for each family
+pairwise_contrasts <- pairs(family_ecosystem_means, adjust = 'tukey') |> 
+    as.data.frame()
+
+# Converting Tukey pairwise comparisons to letter display for each family
+ecosystem_signif_letters <- pairwise_contrasts |> 
+    group_by(family_pooled) |> 
+    summarise(letter_list = list(multcompLetters(setNames(p.value, gsub(' - ', '-', contrast)))$Letters), .groups = 'drop') |> 
+    reframe(family_pooled = rep(family_pooled, lengths(letter_list)), ecosystem_code = rep(names(unlist(letter_list))), letter = unlist(letter_list)) |>
+    mutate(ecosystem_lab = factor(ecosystem_code, levels = c('B', 'C', 'G'), labels = c('Plains\nGrassland', 'Desert\nShrubland', 'Desert\nGrassland'))) |> 
+    left_join(predict_ecosystem |> 
+    dplyr::select(family_pooled, ecosystem_lab, conf.high), by = c('family_pooled', 'ecosystem_lab'))
+
+plot_ecosystem <- ggplot() +
+    geom_jitter(data = site_year_means, aes(x = ecosystem_lab, y = mean_richness, color = family_pooled), alpha = 0.5, size = 1.5, width = 0.15) +
+    geom_pointrange(data = predict_ecosystem, aes(x = ecosystem_lab, y = predicted, ymin = conf.low, ymax = conf.high), color = 'black', size = 0.5, linewidth = 0.75) +
+    geom_text(data = ecosystem_signif_letters, aes(x = ecosystem_lab, y = conf.high, label = letter), vjust = -0.6, size = 3.0, fontface = 'bold') +
+    facet_wrap(~ family_pooled, scales = 'free_y', ncol = 3) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.30))) +
+    scale_color_manual(values = family_colour_palette) +
+    labs(title = 'D. Ecosystem Type (Tukey HSD Letters)', x = 'Ecosystem', y = 'Expected Species Richness') +
+    shared_theme
+
+# Joining panels into one figure
+joint_plot <- (plot_time | plot_precip) / (plot_tmax | plot_ecosystem) +
+    plot_annotation(title = 'Drivers of Bee Family Species Richness in Sevilleta National Wildlife Refuge (2002-2019)', subtitle = 'Negative Binomial GLMM Predictions (±95% CI) over Observed Site-Year Means | Slopes: % Change per SD (* Holm-adjusted p < 0.05)')
+
+joint_plot
+```
+
+## Interpretation
+
+1.  **Climate Sensitivity**: After Holm adjustment, only one family exhibited a statistically significant climate slope: for each 1 SD increase in Winter precipitation, expected Megachilidae species richness is reduced by 17.66% (95% CI: [-28.47%, -5.22%], Holm p = 0.0340). This could indicate that increases in Winter precipitation are affecting bee overwintering success in diapause or creating phenological mismatches with host angiosperms. No other family shows a statistically significant response to Winter precipitation, and no observed bee family shows a statistically significant response to Winter maximum temperature. Colletidae/Melittidae does, however, demonstrate a marginally significant relationship with Winter precipitation: a 30.44% reduction in expected species richness (95% CI: [-48.51%, -6.03%], Holm p = 0.0721). Additionally, Colletidae/Melittidae shows the largest negative estimate of species richness with a non-significant relationship to Winter maximum temperature: a reduction of 29.33% (95% CI: [-48.43%, -3.16%], Holm p = 0.1540) for each SD increase in maximum temperature.
+2.  **Temporal Trend**: No family showed a statistically significant temporal response after Holm adjustment. Megachilidae exhibited a marginally significant negative trend in species richness over time: a 13.87% (95% CI: [-24.01%, -2.37%], Holm p = 0.0978) decrease in species richness per standard deviation of years (roughly every 5 years), a cumulative loss of around 40% of per-collection Megachilid species over the observation window (2002-2019).
+3.  **Ecosystem Differences**: Tukey-adjusted pairwise comparisons showed that the only family with statistically significant bee species richness differences across the SEV LTER ecosystems was Andrenidae. Andrenidae species richness was significantly higher in the Chihuahuan desert shrubland (C) ecosystem than in either the desert grassland (G) (by 33.1%, log-scale contrast C - G = 0.286, Tukey p = 0.0065) or plains grassland (B) (by 29.1%, log-scale contrast C - B = 0.256, Tukey p = 0.0429) ecosystems. This reflects shrubland host plant affinities of the many oligolectic species in Andrenidae (Kazenel et al., 2020; Minckley et al., 2000). No other family demonstrated a statistically significant pairwise difference across the ecosystem types.
+
+## Conclusion
+
+Aggregated metrics of bee diversity, like overall species richness, can obscure ecological responses across bee lineages. From 2002 to 2019 at the Sevilleta National Wildlife Refuge, native bee families respond inconsistently to winter climate and ecosystem type. Higher Winter precipitation significantly reduced Megachilid species richness (-17.66% per SD, 95% CI: [-28.47%, -5.22%], Holm p = 0.0340) alongside a suggested temporal decline (-13.87% per SD, 95% CI: [-24.01%, -2.37%], Holm p = 0.0978), while Andrenid species richness is higher in the Chihuahuan Desert Shrubland than the desert (by 33.1%) and plains (by 29.1%) grassland ecosystems. Life history traits like host plant specialisation and overwintering biology govern how bee lineages experience and respond to environmental stressors; accounting for differences among bee families is useful for predicting how aridland bee communities will be affected by their changing environment.
+
+## References
+
+### Datasets
+
+1. **PRISM Climate Group, Oregon State University.** (2001–2019). *PRISM Gridded Climate Data (800 metre Monthly Total Precipitation [ppt] and Mean Maximum Temperature [tmax])*. Oregon State University. <https://prism.oregonstate.edu/> (Accessed December 2026).
+2. **Wright, K. W., Kazenel, M. R., Bettinelli, J., Griswold, T. L., McLellan, J., Whitney, K. D., & Rudgers, J. A.** (2023). *Bee species abundance and composition in three ecosystem types at the Sevilleta National Wildlife Refuge, New Mexico, USA ver 7*. Environmental Data Initiative. <https://doi.org/10.6073/pasta/5a007cc78cf32244cb8a812f5be2ef60> (Accessed December 2026).
+
+### Literature Cited
+
+1. **Danforth, B. N., Minckley, R. L., Neff, J. L., & Fawcett, F.** (2019). *The Solitary Bees: Biology, Evolution, Conservation*. Princeton University Press. <https://doi.org/10.2307/j.ctvd1c929>
+2. **Kazenel, M. R., Wright, K. W., Bettinelli, J., Griswold, T. L., Whitney, K. D., & Rudgers, J. A.** (2020). Predicting changes in bee assemblages following state transitions at North American dryland ecotones. *Scientific Reports*, 10, 708. <https://doi.org/10.1038/s41598-020-57553-2>
+3. **Minckley, R. L., Cane, J. H., & Kervin, L.** (2000). Origins and ecological consequences of pollen specialization among desert bees. *Proceedings of the Royal Society B: Biological Sciences*, 267(1440), 265–271. <https://doi.org/10.1098/rspb.2000.0996>
+4. **Orr, M. C., Hughes, A. C., Chesters, D., Pickering, J., Zhu, C.-D., & Asher, J. S.** (2021). Global patterns and drivers of bee distribution. *Current Biology*, 31(3), 451–458.e4. <https://doi.org/10.1016/j.cub.2020.10.053>
+5. **Smith, C., Bachelder, N., Russell, A. L., Morales, V., Mosher, A. R., & Seltmann, K. C.** (2025). Pollen specialist bee species are accurately predicted from visitation, occurrence and phylogenetic data. *Oecologia*, 207(1), 13. <https://doi.org/10.1007/s00442-024-05653-5>
