@@ -25,6 +25,12 @@ execute:
 
 ![Sevilleta National Wildlife Refuge, Socorro County, New Mexico. Photo by Shari Garland (CC BY-SA 4.0).](SNWR_Socorro_IMG_3922.jpg)
 
+**Author**: [Roshan Andres Nair](https://github.com/roshananair)
+
+**[GitHub Repository](https://github.com/roshananair/sevilleta-bee-richness)**
+
+**[MEDS Portfolio](https://roshananair.github.io/posts.html)**
+
 ## Introduction & Ecological Context
 
 Dryland ecosystems across the globe support high native bee (Hymenoptera: Anthophila) diversity (Orr et al., 2021), and also face rapid shifts in seasonal precipitation and temperature regimes. The Sevilleta National Wildlife Refuge (SNWR) in central New Mexico, U.S. hosts the Sevilleta Long Term Ecological Research (SEV LTER) Network site, which spans ecological transition zones encompassing plains grassland, desert grassland, and Chihuahuan Desert shrubland ecosystems. Previous work at SNWR has demonstrated that ecosystem state transitions in dryland environments shape native bee community assemblages (Kazenel et al., 2020). Evaluating family-level bee species richness can reveal how different lineages respond to environmental stressors. Bee groups differ in their life history traits, including phenology, pollen specialisation, body size, and nesting biology (Danforth et al., 2019), which may impact their sensitivity to climate change and ecosystem states. In arid environments, abundant and diverse oligolectic (dietary specialist) bee species use their diapause state to synchronize their emergence with the flowering phenology of their host plants and survive resource poor periods (Minckley et al., 2000). Focusing this analysis on Winter climate (here, defined as November - March) targets the physiological and ecological processes that govern pre-adult development and adult emergence in the Spring, which ultimately shape bee species richness across families.
@@ -40,7 +46,7 @@ This analysis uses two primary datasets to investigate how bee species richness 
 1.  **SEV LTER Bee Dataset:** Long-term monthly funnel-trap collections (March–October) across three core SNWR ecosystems—Plains Grassland (`B`), Chihuahuan Desert Shrubland (`C`), and Desert Grassland (`G`)—obtained from the Environmental Data Initiative (Wright et al., 2023).
 2.  **PRISM Climate Data:** Monthly 800 m gridded total precipitation (`ppt`) and mean maximum temperature (`tmax`) extracted at the exact coordinates of each ecosystem site from the PRISM Climate Group (Oregon State University, 2001–2019).
 
-```{r library}
+```{r library-options}
 library(tidyverse)
 library(patchwork)
 library(prism)
@@ -58,6 +64,10 @@ library(ggraph)
 
 # Setting contrast options for Type III Anova
 options(contrasts = c("contr.sum", "contr.poly"))
+
+# Setting colour palettes
+family_colour_palette <- c('Andrenidae' = '#BD973D', 'Apidae' = '#5F5C29', 'Colletidae/Melittidae' = '#3B7D6E', 'Halictidae' = '#5792CC', 'Megachilidae' = '#4D5B75')
+ecosystem_colour_palette <- c('B' = '#BD973D', 'C' = '#3B7D6E', 'G' = '#4D5B75')
 ```
 
 ### Data Cleaning, Taxonomic Pooling, & Sampling Coverage
@@ -87,6 +97,7 @@ species <- bee_sp_pooled |>
 
 genus_p <- ggplot(species, aes(x = genus, y = sp_count, fill = family_pooled)) +
     geom_col() +
+    scale_fill_manual(values = family_colour_palette) +
     labs(x = 'Genera (Grouped by Family)', y = 'Species (Count)', title = 'A. SEV LTER Bee Species by Genus', fill = 'Family') +
     theme_bw(base_size = 10) +
     theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7))
@@ -99,6 +110,7 @@ families <- species |>
 
 family_p <- ggplot(families, aes(x = reorder(family_pooled, -sp_count), y = sp_count, fill = family_pooled)) +
     geom_col(show.legend = FALSE) +
+    scale_fill_manual(values = family_colour_palette) +
     labs(x = 'Family', y = 'Species (Count)', title = 'B. SEV LTER Bee Species by Family') +
     theme_bw(base_size = 10) +
     theme(axis.text.x = element_text(angle = 30, hjust = 1))
@@ -136,7 +148,7 @@ sp_richness |>
         geom_line(linewidth = 0.75) + 
         geom_point(size = 1.25) +
         facet_wrap(~ family_pooled, scales = 'free_y', ncol = 1) +
-        scale_color_discrete(labels = ecosystem_codes) +
+        scale_color_manual(values = ecosystem_colour_palette, labels = ecosystem_codes) +
         labs(title = 'Mean Monthly Bee Species Richness per Collection by Family and Ecosystem (2002-2019)', x = 'Year', y = 'Mean Species Richness per Collection', color = 'Ecosystem') +
     theme_bw(base_size = 10) +
     theme(legend.position = 'bottom')
@@ -383,10 +395,6 @@ family_slope_summary |>
 ```{r figure}
 #| fig-width: 15
 #| fig-height: 11
-
-# Setting colour palette
-family_colour_palette <- c('Andrenidae' = '#BD973D', 'Apidae' = '#5F5C29', 'Colletidae/Melittidae' = '#3B7D6E', 'Halictidae' = '#5792CC', 'Megachilidae' = '#4D5B75')
-
 # Scaling parameters, undo z-scores
 year_mean <- mean(family_richness$year, na.rm = TRUE)
 year_sd <- sd(family_richness$year, na.rm = TRUE)
